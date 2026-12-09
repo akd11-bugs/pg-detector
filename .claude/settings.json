@@ -1,0 +1,14 @@
+{
+  "enabledPlugins": {
+    "ponytail@ponytail": true,
+    "tokeneconomizer@tokeneconomizer": true
+  },
+  "extraKnownMarketplaces": {
+    "ponytail": {
+      "source": { "source": "github", "repo": "DietrichGebert/ponytail" }
+    },
+    "tokeneconomizer": {
+      "source": { "source": "directory", "path": "/Users/apple/ffp-blogs/TokenEconomizer" }
+    }
+  }
+}
