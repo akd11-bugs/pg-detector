@@ -8,6 +8,7 @@ Stage 2 (headless, ~15s/site, run only when stage 1 is inconclusive): open a pro
 
 It obeys robots.txt and waits 1s (or the site's Crawl-delay) between requests to the same site.
 Results are saved as each domain finishes; rerun the same command to resume after a crash.
+Outputs: results.xlsx (Summary, Leads, Rejected), results.csv, results_rejected.csv, results.jsonl.
 
 Usage:
     pip install -r requirements.txt && playwright install chromium
@@ -16,9 +17,11 @@ Usage:
 """
 import argparse, asyncio, csv, json, os, re, sys
 from datetime import datetime, timezone
+from urllib.parse import urljoin
 from urllib.robotparser import RobotFileParser
 import httpx
 from playwright.async_api import async_playwright
+from excel_report import write_xlsx
 
 # Each label maps to regexes matched against HTML or network-request URLs.
 SIGNATURES = {
@@ -46,7 +49,9 @@ def verdict(ev):
     if CHECKOUT_LAYERS & set(ev): return "UNKNOWN_CHECKOUT_LAYER"
     return "NOT_RAZORPAY"
 PLATFORM = {"shopify": r"cdn\.shopify\.com|Shopify\.theme", "woocommerce": r"woocommerce",
-            "magento": r"Magento|(?<![a-z])mage/", "wix": r"wixstatic", "custom": r"$^"}
+            "magento": r"Magento|(?<![a-z])mage/", "wix": r"wixstatic"}  # no match = "unknown", usually custom-built
+# Target is standalone (custom-built) sites, so these hosted-store platforms are rejected before any other check
+EXCLUDED_PLATFORMS = {"shopify", "woocommerce"}
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
 # ---------- ICP qualification: small, India-only, fashion D2C / ecommerce / SaaS ----------
@@ -77,6 +82,9 @@ def qualify(domain, html, product_count=None):
     global_ = sum(bool(re.search(p, html, re.I)) for p in GLOBAL_SIGNALS)
     if domain.endswith(".in") or domain.endswith(".co.in"):
         india += 1
+    # Store currency set to INR (Shopify / schema.org) is decisive on its own, even for .com stores
+    if re.search(r'"(active|currencyCode|priceCurrency)"\s*:\s*"INR"', html):
+        india += 2
     if india < 2: reasons.append(f"weak_india_signal({india})")
     if global_ >= 2: reasons.append(f"sells_internationally({global_})")
     # Size proxies: a huge catalogue or app-store presence usually means a scaled brand
@@ -173,14 +181,16 @@ async def static_scan(client, domain, ev):
     resp.raise_for_status()  # 403/503 bot walls become UNREACHABLE, not DISQUALIFIED
     html = resp.text
     evidence(html, url, ev)
-    pdp = None
+    pdp, plat = None, platform_of(html)
+    if plat in EXCLUDED_PLATFORMS:
+        return plat, False, pdp, "", [f"platform_excluded({plat})"], None, html
     shopify = "cdn.shopify.com" in html
     count, handle = await shopify_products(client, url) if shopify else (None, None)
     passes, cat, reasons = qualify(domain, html, count)
     if shopify and count is None:
         reasons.append("catalog_size_unknown")  # products.json is blocked, so the size check could not run
     if not passes:
-        return platform_of(html), False, pdp, cat, reasons, count
+        return plat, False, pdp, cat, reasons, count, html
     if handle:  # Shopify: scan a real product page
         pdp = f"{url}/products/{handle}"
         try:
@@ -193,7 +203,71 @@ async def static_scan(client, domain, ev):
                 evidence((await get(client, url + path, timeout=10)).text, url + path, ev)
             except Exception:
                 pass
-    return platform_of(html), True, pdp, cat, reasons, count
+    return plat, True, pdp, cat, reasons, count, html
+
+# ---------- Contacts: the business email and phone the site publishes itself ----------
+EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
+JUNK_EMAIL = r"\.(png|jpe?g|gif|webp|svg|css|js)$|example\.|sentry|wixpress|@domain\.|yourdomain|@email\.|u003e"
+BEST_INBOX = r"^(sales|partner|business|bd|founder|ceo|hello|contact|info|enquir|inquir)"
+WORST_INBOX = r"^(support|care|help|order|return|refund|no-?reply)"
+PHONE = r"(?:\+91[\s-]?|\b0)?[6-9]\d{4}[\s-]?\d{5}\b|\b1800[\s-]?\d{3}[\s-]?\d{4}\b"
+
+def visible_text(html):
+    return re.sub(r"<[^>]+>", " ", re.sub(r"<(script|style)\b.*?</\1>", " ", html, flags=re.S | re.I))
+
+def cf_decode(hexstr):
+    """Cloudflare hides emails as data-cfemail="<hex>": the first byte is an XOR key for the rest."""
+    b = bytes.fromhex(hexstr)
+    return "".join(chr(c ^ b[0]) for c in b[1:])
+
+def norm_phone(p):
+    d = re.sub(r"\D", "", p)
+    if d.startswith("1800"): return d
+    if len(d) == 12 and d.startswith("91"): d = d[2:]
+    if len(d) == 11 and d.startswith("0"): d = d[1:]
+    return "+91" + d if len(d) == 10 else None
+
+def extract_contacts(html, domain):
+    """Return (emails best-first, phones) published on a page: mailto/tel links, structured data, visible text."""
+    text = visible_text(html)
+    emails = re.findall(r"mailto:(" + EMAIL + ")", html) + re.findall(EMAIL, text)
+    emails += re.findall(r'"email\\*"\s*:\s*\\*"(' + EMAIL + ")", html)  # JSON-LD, possibly escaped
+    emails += [cf_decode(h) for h in re.findall(r'(?:data-cfemail="|email-protection#)([0-9a-f]{4,})', html)]
+    emails = list(dict.fromkeys(e.lower() for e in emails if not re.search(JUNK_EMAIL, e, re.I)))
+    phones = re.findall(r'tel:([+\d][\d\s().-]{7,})', html) + re.findall(PHONE, text)
+    phones += re.findall(r'telephone\\*"\s*:\s*\\*"([+\d][\d\s().-]{7,})', html)
+    phones = list(dict.fromkeys(filter(None, map(norm_phone, phones))))
+    return rank_emails(emails, domain), phones[:5]
+
+def rank_emails(emails, domain):
+    """Site's own domain first, then sales/hello/info-type inboxes, support/care-type inboxes last."""
+    def key(e):
+        own = e.endswith("@" + domain) or e.endswith("." + domain)
+        tier = 0 if re.match(BEST_INBOX, e) else 2 if re.match(WORST_INBOX, e) else 1
+        return (not own, tier)
+    return sorted(emails, key=key)[:5]
+
+async def find_contacts(client, domain, home_html):
+    """Homepage first, then up to 3 contact/about pages it links to (or /contact-us). Stops once both are found."""
+    url = f"https://{domain}"
+    emails, phones, pages = *extract_contacts(home_html, domain), [url]
+    links = re.findall(r'href="([^"#]*(?:contact|about|reach-us|get-in-touch)[^"#]*)"', home_html, re.I)
+    links = [urljoin(url + "/", l) for l in links]
+    links = [l for l in dict.fromkeys(links) if clean(l) == domain][:3] or [url + "/contact-us", url + "/contact"]
+    for link in links:
+        if emails and phones:
+            break
+        try:
+            r = await get(client, link, timeout=10)
+            if r.status_code != 200:
+                continue
+        except Exception:
+            continue
+        e, p = extract_contacts(r.text, domain)
+        emails = rank_emails(list(dict.fromkeys(emails + e)), domain)
+        phones = list(dict.fromkeys(phones + p))[:5]
+        pages.append(link)
+    return emails, phones, pages
 
 async def headless_scan(browser, domain, pdp, ev):
     ctx = await browser.new_context(user_agent=UA["User-Agent"], locale="en-IN")
@@ -233,7 +307,7 @@ async def scan_one(client, browser, domain):
     out = {"domain": d, "scanned_at": datetime.now(timezone.utc).isoformat()}
     try:
         await load_robots(client, d)
-        plat, passes, pdp, cat, reasons, count = await static_scan(client, d, ev)
+        plat, passes, pdp, cat, reasons, count, html = await static_scan(client, d, ev)
     except RobotsDisallowed as e:
         return {**out, "icp_status": "ROBOTS_DISALLOWED", "priority": "NONE", "error": str(e)[:200]}
     except Exception as e:
@@ -252,6 +326,8 @@ async def scan_one(client, browser, domain):
     meaning = MEANING[priority]
     if stage == "headless_failed" and priority == "NOT_RAZORPAY":
         meaning = "Checkout scan failed, so not confirmed: " + out["headless_error"]
+    if priority in ORDER:  # leads only: fetch the email and phone the site publishes
+        out["emails"], out["phones"], out["contact_pages"] = await find_contacts(client, d, html)
     out.update(icp_status="QUALIFIED", priority=priority, priority_meaning=meaning,
                signals=sorted(ev), evidence=ev, stage=stage)
     return out
@@ -294,9 +370,10 @@ def load_done(jsonl):
 
 def write_outputs(results, outfile):
     results = sorted(results, key=lambda r: ORDER.get(r.get("priority"), 9))
-    header = ["domain", "platform", "category", "shopify_products", "icp_status", "priority",
+    header = ["domain", "emails", "phones", "platform", "category", "shopify_products", "icp_status", "priority",
               "priority_meaning", "signals", "icp_reasons"]
-    row = lambda r: [r["domain"], r.get("platform", ""), r.get("category", ""), r.get("shopify_products", ""),
+    row = lambda r: [r["domain"], ";".join(r.get("emails", [])), ";".join(r.get("phones", [])),
+                     r.get("platform", ""), r.get("category", ""), r.get("shopify_products", ""),
                      r["icp_status"], r["priority"], r.get("priority_meaning", r.get("error", "")),
                      "|".join(r.get("signals", [])), ";".join(r.get("icp_reasons", []))]
     leads = [r for r in results if r["priority"] in ORDER]
@@ -307,6 +384,7 @@ def write_outputs(results, outfile):
             w = csv.writer(f); w.writerow(header); w.writerows(row(r) for r in rows)
     with open(outfile.replace(".csv", "") + ".jsonl", "w") as f:  # full evidence, for agents
         f.writelines(json.dumps(r) + "\n" for r in results)
+    write_xlsx(results, outfile.replace(".csv", "") + ".xlsx", ORDER)  # the human-facing report
     return len(leads), len(rest)
 
 if __name__ == "__main__":
